@@ -57,6 +57,51 @@ to it); without metadata, class names come from `--names`.
 License: LibreYOLO's TinyFormer code is Apache-2.0; the released weights carry the Apache-2.0 + DINOv3 License
 dual license (the backbones are DINOv3-lineage), see LibreYOLO.
 
+### Preparing a new model (step by step)
+
+Do this for every new or retrained TinyFormer model (e.g. a new `best.pt`):
+
+1. **Export to ONNX** with a static shape, at the size you trained with:
+
+   ```bash
+   libreyolo export --model best.pt --format onnx --imgsz 640
+   ```
+
+   This writes `best.onnx`, with the class names and input size in its metadata.
+
+2. **CPU only?** You're done: `./build-cpu/tinyformer_sahi best.onnx images/ -o out`.
+
+3. **GPU (Vulkan or CUDA):** make the model fp16-safe, with a few images like your real ones for calibration
+   (3–10 typical scenes are enough; whole images, the script also takes 640×640 slices from them):
+
+   ```bash
+   pip install onnx onnxruntime numpy pillow
+   python tools/make_fp16_safe.py best.onnx --calib scenes/img1.jpg scenes/img2.jpg scenes/img3.jpg
+   ```
+
+   It prints what it changed and checks the result against the original model, then writes two files next to it:
+   `best_fp16safe.onnx` (backbone + encoder, runs on the GPU) and `best_fp16safe.decoder.onnx` (decoder, runs on
+   the CPU). Keep the two files together.
+
+4. **Run** the fp16-safe model; the first run converts both files to `.mnn`:
+
+   ```bash
+   ./build-vulkan/tinyformer_sahi best_fp16safe.onnx images/ -o out
+   ```
+
+   The start-up line should say `Backend: MNN, Vulkan + decoder on CPU (fp32)`.
+
+5. **Check once** that the GPU agrees with the CPU on one of your images: the two runs should give the same
+   detections, with scores within about 0.03.
+
+   ```bash
+   ./build-vulkan/tinyformer_sahi best_fp16safe.onnx test.jpg --csv gpu.csv -o gpu.jpg
+   ./build-vulkan/tinyformer_sahi best.onnx test.jpg --backend cpu --csv cpu.csv -o cpu.jpg
+   ```
+
+After retraining, start again at step 1: the rewritten files belong to one set of weights. Don't run the original
+`best.onnx` on the GPU; it gives `test run failed: non-finite outputs` (see below).
+
 ### GPU backends (fp16)
 
 MNN's CUDA and Vulkan backends run the model in fp16 (`--precision normal`), and TinyFormer as exported doesn't
