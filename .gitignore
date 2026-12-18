@@ -7,3 +7,4 @@ build-*/
 output/
 output.jpg
 *.csv
+third_party/

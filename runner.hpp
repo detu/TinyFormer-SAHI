@@ -1,7 +1,7 @@
 // Inference engine behind the detector: a Runner owns one model session with a
 // fixed batch size, a host input buffer and the two host outputs of a
-// DETR-style model, class logits and boxes (MNN: CUDA, Vulkan or CPU,
-// mnn_runner.cpp).
+// DETR-style model, class logits and boxes (ONNX Runtime: WebGPU or CPU,
+// ort_runner.cpp).
 #pragma once
 
 #include <cstdint>
@@ -12,11 +12,9 @@
 #include "region_ops.hpp"
 
 struct EngineConfig {
-    std::string model_path;            // .mnn
-    std::string decoder_path;          // optional .mnn of the decoder, run on the CPU in fp32 on the first
-                                       // model's outputs (tools/make_fp16_safe.py splits GPU models so)
+    std::string model_path;            // .onnx
     std::string backend = "auto";      // auto or one of available_backends()
-    std::string precision = "normal";  // normal, high, low (fp16 where the backend supports it)
+    std::string webgpu_plugin;         // WebGPU plugin library; empty: next to libonnxruntime.so / the program
     int threads = 4;                   // CPU threads
     int batch = 8;                     // regions per run (if the model accepts a batch dimension)
     int size = 640;                    // network input size
@@ -27,10 +25,9 @@ struct EngineConfig {
 };
 
 struct RunnerInfo {
-    std::string backend;  // what actually runs, e.g. "CUDA", "CPU (8 threads)"
+    std::string backend;  // what actually runs, e.g. "WebGPU (Vulkan, AMD ...)", "CPU (8 threads)"
     std::string in_name, logits_name, boxes_name;
     int batch = 1;
-    bool split = false;   // the decoder runs as a second model on the CPU
 };
 
 class Runner {
@@ -53,5 +50,5 @@ std::unique_ptr<Runner> create_runner(const EngineConfig& cfg, RunnerInfo& info,
 // Backends of the engine in this build, GPU first; always ends with "cpu".
 std::vector<std::string> available_backends();
 
-// Name of the inference engine ("MNN").
+// Name of the inference engine ("ONNX Runtime <version>").
 const char* engine_name();

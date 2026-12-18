@@ -1,5 +1,6 @@
-// TinyFormer (LibreYOLO) + SAHI (Slicing Aided Hyper Inference) with MNN (CUDA,
-// Vulkan or CPU).
+// TinyFormer (LibreYOLO) + SAHI (Slicing Aided Hyper Inference) with ONNX
+// Runtime, on the GPU through its WebGPU execution provider (Vulkan on Linux),
+// or on the CPU.
 //
 // The image is cut into overlapping slices at the model's input size (and,
 // with --full, the whole image is added as one more region). Every region is
@@ -10,8 +11,7 @@
 // duplicates and fragments across slice borders are merged as in the SAHI
 // library (greedy NMM with IOS).
 //
-// The model is given as .onnx (converted once to .mnn with MNN's converter,
-// next to the .onnx) or directly as .mnn.
+// The model is LibreYOLO's .onnx export, used as it is (fp32, no conversion).
 
 #include <algorithm>
 #include <cctype>
@@ -44,20 +44,18 @@
 namespace fs = std::filesystem;
 
 struct Options {
-    std::string model;                // .onnx or .mnn
+    std::string model;                // .onnx
     std::vector<std::string> inputs;  // image files and/or directories
     std::string output;               // -o: output file (single image) or directory
     std::string csv_path;             // --csv: optional detections CSV
     std::string names_path;           // --names: class names, one per line (line 1 = class 0)
     std::string backend = "auto";     // auto or one of available_backends()
-    std::string precision = "normal"; // normal, high, low
     std::string in_name, logits_name, boxes_name;
     bool recursive = false;
     bool quiet = false;               // -q: don't print each detection's class and confidence
     bool panel = true;                // --no-panel: no list of detections in the output image's top-right corner
     bool full = false;                // also run on the whole (resized) image
-    bool fp16 = false;                // convert with fp16 weights
-    bool reconvert = false;           // convert again even if the .mnn is up to date
+    std::string webgpu_plugin;        // WebGPU plugin library (default: next to ONNX Runtime)
     int size = 0;                     // model input size (0 = metadata, input shape, else 640)
     int slice = 0;                    // slice size (0 = model input size)
     int batch = 8;                    // regions per run
@@ -83,10 +81,10 @@ static std::string join(const std::vector<std::string>& v, const char* sep) {
 
 static void print_usage(const char* prog) {
     std::cerr
-        << "Usage: " << prog << " <model.onnx|model.mnn> <image|dir> [<image|dir> ...] [options]\n"
+        << "Usage: " << prog << " <model.onnx> <image|dir> [<image|dir> ...] [options]\n"
         << "\n"
-        << "Loads the TinyFormer model once and runs SAHI on every image given. An .onnx model is\n"
-        << "converted to .mnn (next to it) on first use. Directories are scanned for\n"
+        << "Loads the TinyFormer model once and runs SAHI on every image given. Directories are\n"
+        << "scanned for\n"
         << ".jpg/.jpeg/.png/.bmp/.tif/.tiff/.webp files (sorted by name). .png images\n"
         << "are converted to JPEG before detection.\n"
         << "\n"
@@ -101,13 +99,13 @@ static void print_usage(const char* prog) {
         << "      --no-panel         don't list the detections in the top-right corner of the output image\n"
         << "\n"
         << "  -d, --backend <b>      " << join(available_backends(), ", ") << " or auto (default: auto =\n"
-        << "                         the first available of those, in that order)\n"
-        << "      --precision <p>    normal, high or low (fp16 where supported) (default: normal)\n"
+        << "                         WebGPU if a GPU is found, else CPU)\n"
+        << "      --webgpu-plugin <f> WebGPU plugin library (default: libonnxruntime_providers_webgpu.so\n"
+        << "                         next to libonnxruntime.so, then next to this program)\n"
         << "  -b, --batch <n>        regions per run for a dynamic-batch model (default: 8; a static\n"
         << "                         export uses its own batch size, usually 1)\n"
-        << "  -t, --threads <n>      CPU backend threads and preprocessing (default: all cores)\n"
-        << "      --fp16             convert the .onnx with fp16 weights (smaller, faster on GPU)\n"
-        << "      --reconvert        convert the .onnx again even if the .mnn is up to date\n"
+        << "  -t, --threads <n>      CPU threads (CPU backend, ops kept on the CPU, preprocessing)\n"
+        << "                         (default: all cores)\n"
         << "\n"
         << "  -s, --size <n>         model input size (default: from the model, else 640)\n"
         << "      --slice <n>        slice size (default: model input size)\n"
@@ -148,11 +146,9 @@ static bool parse_args(int argc, char** argv, Options& opt) {
         else if (a == "-q" || a == "--quiet")     { opt.quiet = true; }
         else if (a == "--no-panel")               { opt.panel = false; }
         else if (a == "-d" || a == "--backend")   { if (!(v = next("--backend"))) return false; opt.backend = v; }
-        else if (a == "--precision")              { if (!(v = next("--precision"))) return false; opt.precision = v; }
+        else if (a == "--webgpu-plugin")          { if (!(v = next("--webgpu-plugin"))) return false; opt.webgpu_plugin = v; }
         else if (a == "-b" || a == "--batch")     { if (!(v = next("--batch")))   return false; opt.batch = std::atoi(v); }
         else if (a == "-t" || a == "--threads")   { if (!(v = next("--threads"))) return false; opt.threads = std::atoi(v); }
-        else if (a == "--fp16")                   { opt.fp16 = true; }
-        else if (a == "--reconvert")              { opt.reconvert = true; }
         else if (a == "-s" || a == "--size")      { if (!(v = next("--size")))    return false; opt.size = std::atoi(v); }
         else if (a == "--slice")                  { if (!(v = next("--slice")))   return false; opt.slice = std::atoi(v); }
         else if (a == "--overlap")                { if (!(v = next("--overlap"))) return false; opt.overlap = std::strtof(v, nullptr); }
@@ -184,8 +180,7 @@ static bool parse_args(int argc, char** argv, Options& opt) {
                   << join(avail, ", ") << ")\n";
         return false;
     }
-    if (!one_of(opt.precision, {"normal", "high", "low"}, "--precision") ||
-        !one_of(opt.merge, {"nmm", "nms"}, "--merge") || !one_of(opt.match, {"ios", "iou"}, "--match"))
+    if (        !one_of(opt.merge, {"nmm", "nms"}, "--merge") || !one_of(opt.match, {"ios", "iou"}, "--match"))
         return false;
     if (opt.batch < 1) { std::cerr << "--batch must be at least 1\n"; return false; }
     if (opt.size != 0 && (opt.size < 32 || opt.size % 32)) { std::cerr << "--size must be a multiple of 32\n"; return false; }
@@ -297,69 +292,12 @@ static std::string csv_escape(const std::string& s) {
     return out + "\"";
 }
 
-// ---------------------------------------------------------------------------
-// Model: .onnx -> .mnn conversion
-// ---------------------------------------------------------------------------
-
 static std::string lower_ext(const fs::path& p) {
     std::string e = p.extension().string();
     std::transform(e.begin(), e.end(), e.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return e;
 }
 
-// MNN's converter: built next to this program by CMake (TINYFORMER_MNNCONVERT),
-// else next to the executable, else on PATH.
-static std::string find_converter(const char* argv0) {
-    std::error_code ec;
-#ifdef TINYFORMER_MNNCONVERT
-    if (fs::is_regular_file(TINYFORMER_MNNCONVERT, ec)) return TINYFORMER_MNNCONVERT;
-#endif
-    const fs::path here = fs::absolute(argv0, ec).parent_path() / "MNNConvert";
-    if (fs::is_regular_file(here, ec)) return here.string();
-    return "MNNConvert";
-}
-
-static std::string shell_quote(const std::string& s) {
-    std::string q = "'";
-    for (char c : s) {
-        if (c == '\'') q += "'\\''";
-        else q += c;
-    }
-    return q + "'";
-}
-
-// Converted model for an .onnx: <stem>.mnn (or <stem>.fp16.mnn) next to it,
-// converted again when missing, older than the .onnx, or with --reconvert.
-static bool ensure_mnn(const fs::path& onnx, const Options& opt, const char* argv0, fs::path& mnn) {
-    mnn = onnx;
-    mnn.replace_extension(opt.fp16 ? ".fp16.mnn" : ".mnn");
-    std::error_code ec;
-    if (!opt.reconvert && fs::is_regular_file(mnn, ec) &&
-        fs::last_write_time(mnn, ec) >= fs::last_write_time(onnx, ec))
-        return true;
-    const std::string conv = find_converter(argv0);
-    const fs::path log = fs::path(mnn.string() + ".convert.log");
-    std::string cmd = shell_quote(conv) + " -f ONNX --modelFile " + shell_quote(onnx.string()) + " --MNNModel " +
-                      shell_quote(mnn.string()) + " --bizCode TinyFormer";
-    if (opt.fp16) cmd += " --fp16";
-    cmd += " > " + shell_quote(log.string()) + " 2>&1";
-    std::cout << "Converting " << onnx.string() << " -> " << mnn.string() << (opt.fp16 ? " (fp16 weights)" : "")
-              << " ..." << std::endl;
-    const int rc = std::system(cmd.c_str());
-    if (rc != 0 || !fs::is_regular_file(mnn, ec) || fs::file_size(mnn, ec) == 0) {
-        std::cerr << "Model conversion failed (" << conv << ", exit code " << rc << "). Converter output: "
-                  << log.string() << "\n";
-        std::ifstream lf(log);
-        std::string line, last;
-        int shown = 0;
-        while (std::getline(lf, line)) last += line + "\n", ++shown;
-        if (shown > 0) std::cerr << (last.size() > 2000 ? last.substr(last.size() - 2000) : last);
-        fs::remove(mnn, ec);
-        return false;
-    }
-    fs::remove(log, ec);
-    return true;
-}
 
 
 // ---------------------------------------------------------------------------
@@ -629,41 +567,18 @@ int main(int argc, char** argv) {
         names_source = opt.names_path;
     }
 
-    // ---- Model: .onnx (MNN: converted to .mnn on first use) or .mnn ----
+    // ---- Model: .onnx, used as it is ----
     std::error_code ec;
     const fs::path model_path(opt.model);
     if (!fs::is_regular_file(model_path, ec)) {
         std::cerr << "Model file not found: " << opt.model << "\n";
         return 1;
     }
-    fs::path onnx_path, mnn_path, dec_mnn_path;
-    const std::string ext = lower_ext(model_path);
-    // A model split by tools/make_fp16_safe.py has its decoder next to it as
-    // <stem>.decoder.onnx (or .decoder.mnn); the decoder runs on the CPU in fp32
-    std::string stem = model_path.stem().string();
-    if (ext == ".mnn" && stem.size() > 5 && stem.compare(stem.size() - 5, 5, ".fp16") == 0) stem.resize(stem.size() - 5);
-    const fs::path dec_onnx = model_path.parent_path() / (stem + ".decoder.onnx");
-    const fs::path dec_mnn = model_path.parent_path() / (stem + ".decoder.mnn");
-    if (ext == ".onnx") {
-        onnx_path = model_path;
-        if (!ensure_mnn(onnx_path, opt, argv[0], mnn_path)) return 1;
-    } else if (ext == ".mnn") {
-        mnn_path = model_path;
-        // Metadata from an .onnx of the same name, if there is one
-        const fs::path guess = model_path.parent_path() / (stem + ".onnx");
-        if (fs::is_regular_file(guess, ec)) onnx_path = guess;
-    } else {
-        std::cerr << "The model must be an .onnx or .mnn file (got " << opt.model << ")\n";
+    if (lower_ext(model_path) != ".onnx") {
+        std::cerr << "The model must be an .onnx file (got " << opt.model << ")\n";
         return 1;
     }
-
-    if (fs::is_regular_file(dec_onnx, ec)) {
-        Options o = opt;
-        o.fp16 = false;  // the decoder runs in fp32
-        if (!ensure_mnn(dec_onnx, o, argv[0], dec_mnn_path)) return 1;
-    } else if (fs::is_regular_file(dec_mnn, ec)) {
-        dec_mnn_path = dec_mnn;
-    }
+    const fs::path onnx_path = model_path;
 
     // ONNX metadata (LibreYOLO writes names, imgsz, model_family)
     OnnxInfo onnx;
@@ -699,10 +614,9 @@ int main(int argc, char** argv) {
     }
 
     EngineConfig cfg;
-    cfg.model_path = mnn_path.string();
-    cfg.decoder_path = dec_mnn_path.string();
+    cfg.model_path = onnx_path.string();
     cfg.backend = opt.backend;
-    cfg.precision = opt.precision;
+    cfg.webgpu_plugin = opt.webgpu_plugin;
     cfg.threads = threads;
     // A static export has a fixed batch (usually 1): run exactly that many regions per call
     int fixed_batch = 0;
@@ -718,7 +632,7 @@ int main(int argc, char** argv) {
     std::string error;
     std::unique_ptr<RegionDetector> detector = RegionDetector::create(cfg, info, error);
     if (!detector) {
-        std::cerr << "Failed to set up " << mnn_path.string() << ": " << error << "\n";
+        std::cerr << "Failed to set up " << onnx_path.string() << ": " << error << "\n";
         return 1;
     }
 
@@ -756,14 +670,13 @@ int main(int argc, char** argv) {
 
     const int slice_size = opt.slice > 0 ? opt.slice : size;
     const double init_ms = std::chrono::duration<double, std::milli>(clock::now() - t0).count();
-    std::cout << "Model: " << mnn_path.string() << (family.empty() ? "" : " (" + family + ")") << " | "
+    std::cout << "Model: " << onnx_path.string() << (family.empty() ? "" : " (" + family + ")") << " | "
               << info.in_name << " -> " << info.logits_name << ", " << info.boxes_name << ", input " << size << "x"
               << size << ", " << info.n_query << " queries x " << info.n_class << " classes\n"
-              << "Backend: " << engine_name() << ", " << info.backend << (info.split ? " + decoder on CPU (fp32)" : "")
+              << "Backend: " << engine_name() << ", " << info.backend
               << " | batch " << info.batch
               << (!info.batch_note.empty() ? " (" + info.batch_note + ")"
                   : fixed_batch > 0 ? std::string(" (static export)") : std::string(""))
-              << " | precision " << opt.precision
               << " | max-det " << opt.max_det << " | NMS in region "
               << (opt.nms_iou > 0.f ? std::to_string(opt.nms_iou).substr(0, 4) : std::string("off")) << "\n"
               << "Slices: " << slice_size << "x" << slice_size << ", overlap " << opt.overlap

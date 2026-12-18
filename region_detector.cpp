@@ -56,8 +56,7 @@ bool probe(Runner& r, const EngineConfig& cfg, int batch, int& Q, int& C, std::s
     for (const auto& x : ref)
         for (float f : x)
             if (!std::isfinite(f)) {
-                error = "non-finite outputs (on a GPU backend: fp16 overflow; run tools/make_fp16_safe.py on the "
-                        ".onnx, or use --backend cpu)";
+                error = "non-finite outputs (try --backend cpu)";
                 return false;
             }
     const float tol[3] = {0.05f, 0.01f, 0.01f};
@@ -116,7 +115,6 @@ std::unique_ptr<RegionDetector> RegionDetector::create(const EngineConfig& cfg, 
     info.logits_name = ri.logits_name;
     info.boxes_name = ri.boxes_name;
     info.batch = ri.batch;
-    info.split = ri.split;
     info.n_query = Q;
     info.n_class = C;
     d->info_ = info;
