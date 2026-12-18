@@ -1,18 +1,22 @@
-# TinyFormer-SAHI — `webgpu` branch
+# TinyFormer-SAHI
 
 [TinyFormer](https://github.com/LibreYOLO/libreyolo) inference on large images with the **SAHI** method (Slicing
 Aided Hyper Inference), running on [ONNX Runtime](https://onnxruntime.ai) with its **WebGPU execution provider** —
 the GPU through Vulkan on Linux (AMD, NVIDIA, Intel) — or on the CPU.
 
-This branch differs from `main` (MNN) only in the inference engine. The command line, inputs and outputs (annotated
-images with the detection panel, optional CSV) are the same. What's different:
-
-- **The model is LibreYOLO's `.onnx` export, used as it is.** No conversion, no `.mnn` file, no fp16 rewrite, no
-  decoder split.
-- **The GPU runs the model in fp32**, so TinyFormer gives the same results as on the CPU (and as LibreYOLO). MNN's
-  GPU backends run fp16, where TinyFormer breaks without the `tools/make_fp16_safe.py` rewrite of `main`.
+- **The model is LibreYOLO's `.onnx` export, used as it is**: no conversion, no rewrite.
+- **The GPU runs the model in fp32**, so the results match the CPU (and LibreYOLO): on a 4056×3040 image
+  (48 slices), all detections matched with boxes overlapping 99.96 % on average and scores within 0.005.
 - ONNX Runtime keeps a few small ops on the CPU (shape computations, the decoder's top-K query selection); the
   DINOv3 backbone, encoder and decoder layers run on the GPU.
+
+The command line and outputs follow the `mnn` branch of [yolov9-sahi](https://github.com/detu/yolov9-sahi/tree/mnn):
+same options, annotated images with a detection panel, optional CSV.
+
+**Other branch:** [`mnn`](https://github.com/detu/TinyFormer-SAHI/tree/mnn) runs on
+[MNN](https://github.com/alibaba/MNN) (CUDA, Vulkan or CPU). MNN's GPU backends compute in fp16, which TinyFormer
+doesn't survive as exported, so that branch needs `tools/make_fp16_safe.py` to rewrite the model and runs the
+decoder on the CPU. It is slower than this version and kept for reference.
 
 ## How it works
 
@@ -70,7 +74,7 @@ your GPU shows up with `vulkaninfo --summary` (package `vulkan-tools`).
 ## Build
 
 ```bash
-git clone -b webgpu https://github.com/detu/TinyFormer-SAHI.git
+git clone https://github.com/detu/TinyFormer-SAHI.git
 cd TinyFormer-SAHI
 cmake -B build
 cmake --build build -j
