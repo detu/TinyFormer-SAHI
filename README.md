@@ -1,5 +1,9 @@
 # tinyformer-sahi
 
+> **This is the `mnn` branch**, kept for reference. The [`main`](https://github.com/detu/TinyFormer-SAHI) branch
+> runs TinyFormer with ONNX Runtime's WebGPU execution provider (Vulkan): faster, and the model runs unchanged in
+> fp32, with no `make_fp16_safe.py` rewrite or CPU decoder needed.
+
 [TinyFormer](https://github.com/LibreYOLO/libreyolo) inference on large images with the **SAHI** method (Slicing
 Aided Hyper Inference), running on [MNN](https://github.com/alibaba/MNN) with a **CUDA** or **Vulkan** backend
 (one per build), or on the CPU.
@@ -151,7 +155,7 @@ sudo apt install build-essential cmake libopencv-dev
 ## Build
 
 ```bash
-git clone --recursive https://github.com/detu/TinyFormer-SAHI.git
+git clone --recursive -b mnn https://github.com/detu/TinyFormer-SAHI.git
 cd TinyFormer-SAHI
 # (already cloned without --recursive?  git submodule update --init)
 
