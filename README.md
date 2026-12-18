@@ -137,6 +137,7 @@ last line says how many more there are. `--no-panel` turns it off.
 | `--slice` | input size | Slice size |
 | `--overlap` | `0.2` | Slice overlap ratio |
 | `--full` | | Also detect on the whole image |
+| `--no-sahi` | | No slicing: run the whole image once and don't merge, as LibreYOLO's `predict` (see *Without SAHI*) |
 | `--conf` | `0.25` | Confidence threshold |
 | `--max-det` | `300` | Detections kept per region: top-K (query, class) pairs |
 | `--iou` | `0` (off) | Class-aware NMS IoU threshold within a region |
@@ -146,13 +147,24 @@ last line says how many more there are. `--no-panel` turns it off.
 | `--in` | the only input | Input tensor name |
 | `--logits`, `--boxes` | `pred_logits`, `pred_boxes` | Output tensor names |
 
+## Without SAHI
+
+```bash
+./build/tinyformer_sahi best.onnx image.jpg --no-sahi -o out.jpg
+```
+
+`--no-sahi` runs the whole image once, resized to the 640×640 input, and keeps TinyFormer's boxes as they are (no
+cross-slice merging) — the same as LibreYOLO's `LibreYOLO("best.onnx").predict("image.jpg")`, whose detections it
+matches. It is as many times faster as SAHI has slices (48× for a 4056×3040 image), but small objects shrink with the
+image (about 6× for 4056×3040) and may be missed. `--slice`, `--overlap` and `--full` don't apply.
+
 ## Speed
 
 TinyFormer is a vision transformer (DINOv3 backbone, global attention over 1,600 patches in 12 blocks, plus a
 deformable DETR decoder) and is several times slower per 640×640 slice than CNN detectors such as YOLOv9 — about
 6× YOLOv9-s on the same CPU. SAHI multiplies that by the number of slices (a 4056×3040 image gives 48 slices at 20 %
-overlap; `--overlap 0.1` gives 35). The GPU makes the biggest difference; check that the start-up line says
-`WebGPU`, not `CPU`.
+overlap; `--overlap 0.1` gives 35), unless you run without it (`--no-sahi`, one run per image). The GPU makes the
+biggest difference; check that the start-up line says `WebGPU`, not `CPU`.
 
 ## Troubleshooting
 

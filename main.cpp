@@ -55,6 +55,7 @@ struct Options {
     bool quiet = false;               // -q: don't print each detection's class and confidence
     bool panel = true;                // --no-panel: no list of detections in the output image's top-right corner
     bool full = false;                // also run on the whole (resized) image
+    bool no_sahi = false;             // --no-sahi: whole image only, no slices, no merging (as LibreYOLO's predict)
     std::string webgpu_plugin;        // WebGPU plugin library (default: next to ONNX Runtime)
     int size = 0;                     // model input size (0 = metadata, input shape, else 640)
     int slice = 0;                    // slice size (0 = model input size)
@@ -111,6 +112,8 @@ static void print_usage(const char* prog) {
         << "      --slice <n>        slice size (default: model input size)\n"
         << "      --overlap <r>      slice overlap ratio (default: 0.20)\n"
         << "      --full             also detect on the whole image (finds large objects)\n"
+        << "      --no-sahi          no slicing: run the whole image once, resized to the input size, and\n"
+        << "                         don't merge (as LibreYOLO's predict; much faster, misses small objects)\n"
         << "      --conf <c>         confidence threshold (default: 0.25)\n"
         << "      --max-det <n>      detections kept per region: top-K (query, class) pairs (default: 300)\n"
         << "      --iou <i>          class-aware NMS IoU threshold within a region; 0 = off (default: 0;\n"
@@ -153,6 +156,7 @@ static bool parse_args(int argc, char** argv, Options& opt) {
         else if (a == "--slice")                  { if (!(v = next("--slice")))   return false; opt.slice = std::atoi(v); }
         else if (a == "--overlap")                { if (!(v = next("--overlap"))) return false; opt.overlap = std::strtof(v, nullptr); }
         else if (a == "--full")                   { opt.full = true; }
+        else if (a == "--no-sahi")                { opt.no_sahi = true; }
         else if (a == "--conf")                   { if (!(v = next("--conf")))    return false; opt.conf = std::strtof(v, nullptr); }
         else if (a == "--iou")                    { if (!(v = next("--iou")))     return false; opt.nms_iou = std::strtof(v, nullptr); }
         else if (a == "--max-det")                { if (!(v = next("--max-det"))) return false; opt.max_det = std::atoi(v); }
@@ -185,6 +189,8 @@ static bool parse_args(int argc, char** argv, Options& opt) {
     if (opt.batch < 1) { std::cerr << "--batch must be at least 1\n"; return false; }
     if (opt.size != 0 && (opt.size < 32 || opt.size % 32)) { std::cerr << "--size must be a multiple of 32\n"; return false; }
     if (opt.max_det < 1) { std::cerr << "--max-det must be at least 1\n"; return false; }
+    if (opt.no_sahi && (opt.full || opt.slice > 0))
+        std::cerr << "Warning: --no-sahi runs the whole image once; --slice and --full are ignored\n";
     if (opt.nms_iou < 0.0f || opt.nms_iou > 1.0f) { std::cerr << "--iou must be in [0, 1]\n"; return false; }
     if (opt.slice < 0) { std::cerr << "--slice must be positive\n"; return false; }
     if (opt.overlap < 0.0f || opt.overlap >= 1.0f) { std::cerr << "--overlap must be in [0, 1)\n"; return false; }
@@ -392,6 +398,7 @@ static std::vector<Detection> merge_detections(const std::vector<Detection>& det
 // SAHI regions of one image: overlapping slices, plus the whole image with
 // --full (skipped when one slice already covers everything).
 static std::vector<Region> sahi_regions(int img_w, int img_h, int slice_size, const Options& opt) {
+    if (opt.no_sahi) return {{0, 0, img_w, img_h}};
     std::vector<Region> regions = generate_slices(img_w, img_h, slice_size, slice_size, opt.overlap);
     if (opt.full && !(regions.size() == 1 && regions[0].width == img_w && regions[0].height == img_h)) {
         regions.push_back({0, 0, img_w, img_h});
@@ -679,9 +686,13 @@ int main(int argc, char** argv) {
                   : fixed_batch > 0 ? std::string(" (static export)") : std::string(""))
               << " | max-det " << opt.max_det << " | NMS in region "
               << (opt.nms_iou > 0.f ? std::to_string(opt.nms_iou).substr(0, 4) : std::string("off")) << "\n"
-              << "Slices: " << slice_size << "x" << slice_size << ", overlap " << opt.overlap
-              << (opt.full ? " + full image" : "") << " | merge " << opt.merge << "/" << opt.match << " > "
-              << opt.match_thresh << " | " << images.size() << " image(s)";
+              << (opt.no_sahi ? std::string("SAHI: off (whole image resized to ") + std::to_string(size) + "x" +
+                                        std::to_string(size) + ", no merging)"
+                              : "Slices: " + std::to_string(slice_size) + "x" + std::to_string(slice_size) +
+                                    ", overlap " + std::to_string(opt.overlap).substr(0, 4) +
+                                    (opt.full ? " + full image" : "") + " | merge " + opt.merge + "/" + opt.match +
+                                    " > " + std::to_string(opt.match_thresh).substr(0, 4))
+              << " | " << images.size() << " image(s)";
     if (!names_source.empty()) std::cout << " | " << class_names.size() << " class names from " << names_source;
     std::cout << " | init " << static_cast<int>(init_ms) << " ms\n";
 
@@ -721,8 +732,9 @@ int main(int argc, char** argv) {
         const int failed = detector->detect(bgr, regions, opt.conf, opt.max_det, opt.nms_iou, per_region);
         std::vector<Detection> all;
         for (auto& v : per_region) all.insert(all.end(), v.begin(), v.end());
-        // Merge duplicates and fragments across slice borders
-        std::vector<Detection> merged = merge_detections(all, opt);
+        // Merge duplicates and fragments across slice borders (no slices with --no-sahi: keep
+        // TinyFormer's set of boxes as it is, like LibreYOLO)
+        std::vector<Detection> merged = opt.no_sahi ? all : merge_detections(all, opt);
         const double infer_ms = std::chrono::duration<double, std::milli>(clock::now() - ti).count();
 
         if (!class_names.empty()) {
