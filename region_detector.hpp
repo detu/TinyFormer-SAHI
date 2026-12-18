@@ -14,6 +14,7 @@ struct DetectorInfo {
     std::string backend;  // what actually runs, e.g. "CUDA"
     std::string in_name, logits_name, boxes_name;
     int batch = 1;
+    bool split = false;  // decoder on the CPU
     std::string batch_note;  // why the batch is smaller than requested, if it is
     int n_query = 0, n_class = 0;
 };

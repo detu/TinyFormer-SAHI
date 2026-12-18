@@ -13,6 +13,8 @@
 
 struct EngineConfig {
     std::string model_path;            // .mnn
+    std::string decoder_path;          // optional .mnn of the decoder, run on the CPU in fp32 on the first
+                                       // model's outputs (tools/make_fp16_safe.py splits GPU models so)
     std::string backend = "auto";      // auto or one of available_backends()
     std::string precision = "normal";  // normal, high, low (fp16 where the backend supports it)
     int threads = 4;                   // CPU threads
@@ -28,6 +30,7 @@ struct RunnerInfo {
     std::string backend;  // what actually runs, e.g. "CUDA", "CPU (8 threads)"
     std::string in_name, logits_name, boxes_name;
     int batch = 1;
+    bool split = false;   // the decoder runs as a second model on the CPU
 };
 
 class Runner {

@@ -57,6 +57,42 @@ to it); without metadata, class names come from `--names`.
 License: LibreYOLO's TinyFormer code is Apache-2.0; the released weights carry the Apache-2.0 + DINOv3 License
 dual license (the backbones are DINOv3-lineage), see LibreYOLO.
 
+### GPU backends (fp16)
+
+MNN's CUDA and Vulkan backends run the model in fp16 (`--precision normal`), and TinyFormer as exported doesn't
+survive that. On a GPU it shows up as `test run failed: non-finite outputs`, or as the same box with score 1.00 in
+every slice; the CPU backend runs in fp32 and is not affected. The causes, found with MNN's Vulkan backend:
+
+- LayerNorm/RMSNorm inputs reach ~300 in the DINOv3 backbone and decoder: their squares overflow fp16.
+- Attention logits reach ~200: `exp()` overflows fp16, and the GPU softmax, which sums ~1600 exponentials in fp16,
+  loses the small terms (45% error); its LayerNorm/ReduceMean kernels lose ~5% the same way, compounding over the
+  12 backbone blocks.
+- The decoder carries `inf` for anchors outside the image, and its deformable attention computes gather indices
+  (`y * W + x`, up to ~6400) and sampling positions in floating point, which fp16 can't hold (off by up to 4).
+
+`tools/make_fp16_safe.py` rewrites the ONNX model so the backbone and encoder (almost all of the compute) run
+correctly in fp16, and splits off the decoder, which the program then runs on the CPU in fp32:
+
+- each norm gets its input scaled by a calibrated power of two (norms are scale-invariant), and its means are
+  computed as a MatMul with a column of 1/d (GPU matrix kernels accumulate accurately);
+- softmax becomes `exp(x - max) / sum`, the sum again as a MatMul;
+- `inf` constants become 1e4, and `log(a / b)` becomes `log(a) - log(b)`;
+- the decoder is written to `<name>.decoder.onnx`; the program finds it next to the model and runs it on the CPU.
+
+In fp32 the rewritten model gives the same results as the original (the script checks before saving). On MNN's
+Vulkan backend it matches the CPU result closely (scores within ~0.01, boxes within a pixel).
+
+```bash
+pip install onnx onnxruntime numpy pillow
+python tools/make_fp16_safe.py best.onnx --calib img1.jpg img2.jpg
+#   -> best_fp16safe.onnx (backbone + encoder, GPU) and best_fp16safe.decoder.onnx (decoder, CPU)
+./build-vulkan/tinyformer_sahi best_fp16safe.onnx images/ -o out
+#   Backend: MNN, Vulkan + decoder on CPU (fp32) | ...
+```
+
+Pass a few images like your real ones to `--calib` (whole images; 640×640 slices are taken from them too). Keep both
+files together; `--no-split` keeps the decoder in one file (it will then run on the GPU, in fp16, less accurately).
+
 ## Requirements
 
 - CMake ≥ 3.18, a C++17 compiler, OpenCV (core, imgproc, imgcodecs, dnn), OpenMP
@@ -159,6 +195,8 @@ last line says how many more there are. `--no-panel` turns it off.
 
 ## Troubleshooting
 
+- **`test run failed: non-finite outputs`**, or identical boxes with score 1.00 in every slice, on CUDA/Vulkan –
+  fp16 overflow; convert the model with `tools/make_fp16_safe.py` (see *GPU backends (fp16)*), or use `--backend cpu`.
 - **`batch 8 gives wrong results with this model`** – a dynamic export traced at batch 1; use a static export, or
   export with `--dynamic --batch 2` (see *Model*). Until then it runs one region per call.
 - **`nvcc not found`** – install the CUDA toolkit or pass `-DTINYFORMER_NVCC=/usr/local/cuda/bin/nvcc`; or build the

@@ -32,6 +32,12 @@ class MnnRunner : public Runner {
 public:
     std::shared_ptr<MNN::Interpreter> net;
     MNN::Session* session = nullptr;
+    // Optional decoder stage: a second model on the CPU (fp32) fed with the
+    // first model's outputs, matched by name
+    std::shared_ptr<MNN::Interpreter> dec_net;
+    MNN::Session* dec_session = nullptr;
+    struct Link { MNN::Tensor* from; MNN::Tensor* to; std::unique_ptr<MNN::Tensor> host; };
+    std::vector<Link> links;
     MNN::Tensor* in = nullptr;
     MNN::Tensor* out_logits = nullptr;
     MNN::Tensor* out_boxes = nullptr;
@@ -40,16 +46,35 @@ public:
     EngineConfig cfg;
 
     ~MnnRunner() override {
+        if (dec_net && dec_session) dec_net->releaseSession(dec_session);
         if (net && session) net->releaseSession(session);
     }
+
+    // The interpreter/session whose outputs are the detections
+    MNN::Interpreter* out_net() const { return dec_net ? dec_net.get() : net.get(); }
+    MNN::Session* out_session() const { return dec_net ? dec_session : session; }
 
     // Shape the session for `batch` regions; false if the model can't take it
     // (error stays empty) or on a hard error (error set).
     bool resize(int batch, std::string& error) {
         net->resizeTensor(in, {batch, 3, cfg.size, cfg.size});
         net->resizeSession(session);
-        out_logits = net->getSessionOutput(session, logits_name.c_str());
-        out_boxes = net->getSessionOutput(session, boxes_name.c_str());
+        if (dec_net) {
+            links.clear();
+            for (const auto& kv : dec_net->getSessionInputAll(dec_session)) {
+                MNN::Tensor* from = net->getSessionOutput(session, kv.first.c_str());
+                if (!from) {
+                    error = "the decoder's input '" + kv.first + "' is not an output of the first model";
+                    return false;
+                }
+                dec_net->resizeTensor(kv.second, from->shape());
+                links.push_back({from, kv.second, nullptr});
+            }
+            dec_net->resizeSession(dec_session);
+            for (Link& l : links) l.host.reset(new MNN::Tensor(l.from, MNN::Tensor::CAFFE));
+        }
+        out_logits = out_net()->getSessionOutput(out_session(), logits_name.c_str());
+        out_boxes = out_net()->getSessionOutput(out_session(), boxes_name.c_str());
         if (!out_logits || !out_boxes) {
             error = "outputs '" + logits_name + "' / '" + boxes_name + "' not found";
             return false;
@@ -78,6 +103,19 @@ public:
         if (rc != MNN::NO_ERROR) {
             error = "runSession failed (MNN error " + std::to_string(static_cast<int>(rc)) + ")";
             return false;
+        }
+        if (dec_net) {
+            for (Link& l : links) {
+                if (!l.from->copyToHostTensor(l.host.get()) || !l.to->copyFromHostTensor(l.host.get())) {
+                    error = "passing features to the decoder failed";
+                    return false;
+                }
+            }
+            const MNN::ErrorCode rc2 = dec_net->runSession(dec_session);
+            if (rc2 != MNN::NO_ERROR) {
+                error = "decoder runSession failed (MNN error " + std::to_string(static_cast<int>(rc2)) + ")";
+                return false;
+            }
         }
         if (!out_logits->copyToHostTensor(host_logits.get()) || !out_boxes->copyToHostTensor(host_boxes.get())) {
             error = "copy from the backend failed";
@@ -161,6 +199,27 @@ std::unique_ptr<Runner> create_runner(const EngineConfig& cfg, RunnerInfo& info,
         return nullptr;
     }
 
+    if (!cfg.decoder_path.empty()) {
+        m->dec_net.reset(MNN::Interpreter::createFromFile(cfg.decoder_path.c_str()), MNN::Interpreter::destroy);
+        if (!m->dec_net) {
+            error = "MNN cannot load " + cfg.decoder_path;
+            return nullptr;
+        }
+        m->dec_net->setSessionMode(MNN::Interpreter::Session_Release);
+        MNN::ScheduleConfig sc;
+        sc.type = MNN_FORWARD_CPU;
+        sc.numThread = std::max(1, cfg.threads);
+        MNN::BackendConfig bc;
+        bc.precision = MNN::BackendConfig::Precision_High;  // fp32, also on CPUs with fp16 arithmetic
+        sc.backendConfig = &bc;
+        m->dec_session = m->dec_net->createSession(sc);
+        if (!m->dec_session) {
+            error = "MNN could not create a session for the decoder";
+            return nullptr;
+        }
+        info.split = true;
+    }
+
     m->in = cfg.in_name.empty() ? m->net->getSessionInput(m->session, nullptr)
                                 : m->net->getSessionInput(m->session, cfg.in_name.c_str());
     if (!m->in) {
@@ -171,7 +230,7 @@ std::unique_ptr<Runner> create_runner(const EngineConfig& cfg, RunnerInfo& info,
 
     // The two outputs: by --logits/--boxes, else LibreYOLO's names, else by shape
     // (boxes are the output whose last dimension is 4).
-    const std::map<std::string, MNN::Tensor*>& outs = m->net->getSessionOutputAll(m->session);
+    const std::map<std::string, MNN::Tensor*>& outs = m->out_net()->getSessionOutputAll(m->out_session());
     std::string ln = cfg.logits_name, bn = cfg.boxes_name;
     if (ln.empty() && outs.count("pred_logits")) ln = "pred_logits";
     if (bn.empty() && outs.count("pred_boxes")) bn = "pred_boxes";

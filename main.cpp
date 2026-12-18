@@ -636,22 +636,33 @@ int main(int argc, char** argv) {
         std::cerr << "Model file not found: " << opt.model << "\n";
         return 1;
     }
-    fs::path onnx_path, mnn_path;
+    fs::path onnx_path, mnn_path, dec_mnn_path;
     const std::string ext = lower_ext(model_path);
+    // A model split by tools/make_fp16_safe.py has its decoder next to it as
+    // <stem>.decoder.onnx (or .decoder.mnn); the decoder runs on the CPU in fp32
+    std::string stem = model_path.stem().string();
+    if (ext == ".mnn" && stem.size() > 5 && stem.compare(stem.size() - 5, 5, ".fp16") == 0) stem.resize(stem.size() - 5);
+    const fs::path dec_onnx = model_path.parent_path() / (stem + ".decoder.onnx");
+    const fs::path dec_mnn = model_path.parent_path() / (stem + ".decoder.mnn");
     if (ext == ".onnx") {
         onnx_path = model_path;
         if (!ensure_mnn(onnx_path, opt, argv[0], mnn_path)) return 1;
     } else if (ext == ".mnn") {
         mnn_path = model_path;
         // Metadata from an .onnx of the same name, if there is one
-        fs::path guess = model_path;
-        std::string stem = guess.stem().string();
-        if (stem.size() > 5 && stem.compare(stem.size() - 5, 5, ".fp16") == 0) stem.resize(stem.size() - 5);
-        guess = model_path.parent_path() / (stem + ".onnx");
+        const fs::path guess = model_path.parent_path() / (stem + ".onnx");
         if (fs::is_regular_file(guess, ec)) onnx_path = guess;
     } else {
         std::cerr << "The model must be an .onnx or .mnn file (got " << opt.model << ")\n";
         return 1;
+    }
+
+    if (fs::is_regular_file(dec_onnx, ec)) {
+        Options o = opt;
+        o.fp16 = false;  // the decoder runs in fp32
+        if (!ensure_mnn(dec_onnx, o, argv[0], dec_mnn_path)) return 1;
+    } else if (fs::is_regular_file(dec_mnn, ec)) {
+        dec_mnn_path = dec_mnn;
     }
 
     // ONNX metadata (LibreYOLO writes names, imgsz, model_family)
@@ -689,6 +700,7 @@ int main(int argc, char** argv) {
 
     EngineConfig cfg;
     cfg.model_path = mnn_path.string();
+    cfg.decoder_path = dec_mnn_path.string();
     cfg.backend = opt.backend;
     cfg.precision = opt.precision;
     cfg.threads = threads;
@@ -747,7 +759,8 @@ int main(int argc, char** argv) {
     std::cout << "Model: " << mnn_path.string() << (family.empty() ? "" : " (" + family + ")") << " | "
               << info.in_name << " -> " << info.logits_name << ", " << info.boxes_name << ", input " << size << "x"
               << size << ", " << info.n_query << " queries x " << info.n_class << " classes\n"
-              << "Backend: " << engine_name() << ", " << info.backend << " | batch " << info.batch
+              << "Backend: " << engine_name() << ", " << info.backend << (info.split ? " + decoder on CPU (fp32)" : "")
+              << " | batch " << info.batch
               << (!info.batch_note.empty() ? " (" + info.batch_note + ")"
                   : fixed_batch > 0 ? std::string(" (static export)") : std::string(""))
               << " | precision " << opt.precision
